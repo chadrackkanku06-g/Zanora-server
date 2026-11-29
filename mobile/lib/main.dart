@@ -55,6 +55,9 @@ class AuthGate extends StatelessWidget {
         final user = snapshot.data;
         if (user == null) return const AuthPage();
         if (!user.emailVerified) return const VerifyEmailPage();
+        if (user.phoneNumber == null || user.phoneNumber!.isEmpty) {
+          return const PhoneVerificationPage();
+        }
         return const HomePage();
       },
     );
@@ -292,6 +295,293 @@ class VerifyEmailPage extends StatelessWidget {
               child: const Text('Changer de compte'),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+
+class PhoneVerificationPage extends StatefulWidget {
+  const PhoneVerificationPage({super.key});
+
+  @override
+  State<PhoneVerificationPage> createState() => _PhoneVerificationPageState();
+}
+
+class _PhoneVerificationPageState extends State<PhoneVerificationPage> {
+  final _phone = TextEditingController();
+  final _smsCode = TextEditingController();
+  String? _verificationId;
+  int? _resendToken;
+  bool _sending = false;
+  bool _checking = false;
+  String? _error;
+  String? _info;
+
+  @override
+  void dispose() {
+    _phone.dispose();
+    _smsCode.dispose();
+    super.dispose();
+  }
+
+  void _showHome() {
+    if (!mounted) return;
+    Navigator.of(context).pushAndRemoveUntil(
+      MaterialPageRoute(builder: (_) => const HomePage()),
+      (_) => false,
+    );
+  }
+
+  Future<void> _linkPhoneCredential(PhoneAuthCredential credential) async {
+    if (_checking) return;
+    setState(() {
+      _checking = true;
+      _error = null;
+      _info = null;
+    });
+    try {
+      final user = FirebaseAuth.instance.currentUser;
+      if (user == null) {
+        throw FirebaseAuthException(
+          code: 'no-current-user',
+          message: 'Aucun compte connecté.',
+        );
+      }
+      await user.linkWithCredential(credential);
+      await FirebaseAuth.instance.currentUser?.reload();
+      _showHome();
+    } on FirebaseAuthException catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = _phoneMessage(e.code);
+          _checking = false;
+        });
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _error = 'La vérification a échoué. Réessayez.';
+          _checking = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _sendCode({bool resend = false}) async {
+    final number = _phone.text.trim().replaceAll(' ', '');
+    if (!RegExp(r'^\+[1-9]\d{7,14}$').hasMatch(number)) {
+      setState(() {
+        _error = 'Entrez le numéro au format international, par exemple +243XXXXXXXXX.';
+        _info = null;
+      });
+      return;
+    }
+
+    setState(() {
+      _sending = true;
+      _error = null;
+      _info = null;
+      _verificationId = null;
+      _smsCode.clear();
+    });
+
+    try {
+      await FirebaseAuth.instance.verifyPhoneNumber(
+        phoneNumber: number,
+        timeout: const Duration(seconds: 60),
+        forceResendingToken: resend ? _resendToken : null,
+        verificationCompleted: (PhoneAuthCredential credential) async {
+          await _linkPhoneCredential(credential);
+        },
+        verificationFailed: (FirebaseAuthException e) {
+          if (!mounted) return;
+          setState(() {
+            _sending = false;
+            _error = _phoneMessage(e.code);
+          });
+        },
+        codeSent: (String verificationId, int? resendToken) {
+          if (!mounted) return;
+          setState(() {
+            _verificationId = verificationId;
+            _resendToken = resendToken;
+            _sending = false;
+            _info = 'Code SMS envoyé. Saisissez les 6 chiffres reçus.';
+          });
+        },
+        codeAutoRetrievalTimeout: (String verificationId) {
+          if (!mounted) return;
+          setState(() {
+            _verificationId = verificationId;
+            _sending = false;
+          });
+        },
+      );
+    } on FirebaseAuthException catch (e) {
+      if (mounted) {
+        setState(() {
+          _sending = false;
+          _error = _phoneMessage(e.code);
+        });
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _sending = false;
+          _error = 'Impossible d’envoyer le SMS. Vérifiez la connexion et réessayez.';
+        });
+      }
+    }
+  }
+
+  Future<void> _confirmCode() async {
+    final id = _verificationId;
+    final code = _smsCode.text.trim();
+    if (id == null) {
+      setState(() => _error = 'Demandez d’abord un code SMS.');
+      return;
+    }
+    if (!RegExp(r'^\d{6}$').hasMatch(code)) {
+      setState(() => _error = 'Le code doit contenir exactement 6 chiffres.');
+      return;
+    }
+    final credential = PhoneAuthProvider.credential(
+      verificationId: id,
+      smsCode: code,
+    );
+    await _linkPhoneCredential(credential);
+  }
+
+  String _phoneMessage(String code) {
+    switch (code) {
+      case 'invalid-phone-number':
+        return 'Le numéro de téléphone est invalide.';
+      case 'too-many-requests':
+        return 'Trop de tentatives. Attendez avant de réessayer.';
+      case 'quota-exceeded':
+        return 'La limite de SMS Firebase est atteinte. Réessayez plus tard.';
+      case 'invalid-verification-code':
+        return 'Le code SMS est incorrect.';
+      case 'session-expired':
+        return 'Le code a expiré. Demandez-en un nouveau.';
+      case 'credential-already-in-use':
+        return 'Ce numéro est déjà associé à un autre compte ZANORA.';
+      case 'provider-already-linked':
+        return 'Un numéro est déjà associé à ce compte.';
+      case 'operation-not-allowed':
+        return 'La connexion par téléphone n’est pas activée dans Firebase.';
+      case 'no-current-user':
+        return 'Votre session a expiré. Reconnectez-vous.';
+      default:
+        return 'Vérification impossible pour le moment ($code).';
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Vérifier le téléphone'),
+        actions: [
+          IconButton(
+            tooltip: 'Déconnexion',
+            onPressed: () => FirebaseAuth.instance.signOut(),
+            icon: const Icon(Icons.logout),
+          ),
+        ],
+      ),
+      body: SafeArea(
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(24),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 440),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Icon(Icons.sms_outlined,
+                      size: 58, color: Color(0xFF1769E0)),
+                  const SizedBox(height: 18),
+                  const Text(
+                    'Confirmez votre numéro',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(fontSize: 23, fontWeight: FontWeight.bold),
+                  ),
+                  const SizedBox(height: 10),
+                  const Text(
+                    'Pour sécuriser votre compte ZANORA, nous allons envoyer un code par SMS. Utilisez le format international, avec le signe + et l’indicatif du pays.',
+                    textAlign: TextAlign.center,
+                  ),
+                  const SizedBox(height: 24),
+                  TextField(
+                    controller: _phone,
+                    keyboardType: TextInputType.phone,
+                    decoration: const InputDecoration(
+                      labelText: 'Numéro de téléphone',
+                      hintText: '+243XXXXXXXXX',
+                      prefixIcon: Icon(Icons.phone_android),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  FilledButton(
+                    onPressed: _sending || _checking
+                        ? null
+                        : () => _sendCode(resend: _verificationId != null),
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: _sending
+                          ? const SizedBox(
+                              width: 20,
+                              height: 20,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : Text(_verificationId == null
+                              ? 'Envoyer le code SMS'
+                              : 'Renvoyer le code'),
+                    ),
+                  ),
+                  if (_verificationId != null) ...[
+                    const SizedBox(height: 18),
+                    TextField(
+                      controller: _smsCode,
+                      keyboardType: TextInputType.number,
+                      maxLength: 6,
+                      decoration: const InputDecoration(
+                        labelText: 'Code reçu par SMS',
+                        hintText: '123456',
+                        prefixIcon: Icon(Icons.lock_outline),
+                        counterText: '',
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    FilledButton(
+                      onPressed: _checking ? null : _confirmCode,
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: _checking
+                            ? const SizedBox(
+                                width: 20,
+                                height: 20,
+                                child: CircularProgressIndicator(strokeWidth: 2),
+                              )
+                            : const Text('Vérifier et terminer'),
+                      ),
+                    ),
+                  ],
+                  if (_info != null) ...[
+                    const SizedBox(height: 14),
+                    Text(_info!, style: const TextStyle(color: Colors.green)),
+                  ],
+                  if (_error != null) ...[
+                    const SizedBox(height: 14),
+                    Text(_error!, style: const TextStyle(color: Colors.red)),
+                  ],
+                ],
+              ),
+            ),
+          ),
         ),
       ),
     );
